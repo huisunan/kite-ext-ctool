@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout extension
+        uses: actions/checkout@v4
+        with:
+          path: ext
+
+      # The extension is a standalone crate whose Cargo.toml points at
+      # `../kite/crates/kite-sdk` for `kite-sdk` 0.3 (plugin ABI v1, CPUI 0.4.2).
+      # Keep this ref in sync with the SDK / CPUI version the extension targets.
+      - name: Checkout Kite (kite-sdk 0.3 / CPUI 0.4.2)
+        uses: actions/checkout@v4
+        with:
+          repository: huisunan/kite
+          ref: main
+          path: kite
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.100.0-x86_64-pc-windows-msvc --profile minimal
+          rustup default 1.100.0-x86_64-pc-windows-msvc
+
+      - name: Test
+        run: cargo test --locked --manifest-path ext/Cargo.toml
+
+      - name: Build release DLL
+        run: cargo build --locked --release --manifest-path ext/Cargo.toml
+
+      - name: Package
+        run: |
+          $dll = "ext/target/release/kite_ext_ctool.dll"
+          if (-not (Test-Path $dll)) { throw "Built DLL not found: $dll" }
+          $stage = "dist/kite-ext-ctool"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item -LiteralPath $dll -Destination (Join-Path $stage "kite_ext_ctool.dll")
+          $zip = "dist/kite-ext-ctool-windows-x64.zip"
+          if (Test-Path $zip) { Remove-Item -LiteralPath $zip -Force }
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kite-ext-ctool-windows-x64
+          path: dist/kite-ext-ctool-windows-x64.zip
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ext
+      - uses: actions/checkout@v4
+        with:
+          repository: huisunan/kite
+          ref: main
+          path: kite
+      - name: Test and build both Mac architectures
+        working-directory: ext
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo test --locked
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          bash tools/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kite-ext-ctool-macos-universal
+          path: ext/dist/kite-ext-ctool-macos-universal.zip
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kite-ext-ctool-*
+          merge-multiple: true
+          path: dist
+      - name: Publish both packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          packages=(dist/kite-ext-ctool-windows-x64.zip dist/kite-ext-ctool-macos-universal.zip)
+          for file in "${packages[@]}"; do test -s "$file"; done
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${packages[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${packages[@]}" --verify-tag --generate-notes
+          fi
